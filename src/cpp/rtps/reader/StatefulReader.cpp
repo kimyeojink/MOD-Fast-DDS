@@ -43,6 +43,73 @@
 
 #define IDSTRING "(ID:" << std::this_thread::get_id() << ") " <<
 
+#include <time.h>
+#include <stdint.h>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
+
+static inline uint64_t now_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+struct RxAggTiming
+{
+    uint64_t first_frag_wall_ns = 0;  // 첫 fragment 도착 wall time
+    uint64_t defrag_cpu_ns = 0;       // add_fragments CPU 누적
+    bool first_seen = false;
+};
+
+static std::mutex g_rx_timing_mtx;
+static std::unordered_map<long, RxAggTiming> g_rx_timing;
+
+static inline void rx_on_frag_msg_in(long seq_key)
+{
+    std::lock_guard<std::mutex> lock(g_rx_timing_mtx);
+    RxAggTiming& st = g_rx_timing[seq_key];
+    if (!st.first_seen)
+    {
+        st.first_seen = true;
+        st.first_frag_wall_ns = now_ns();
+    }
+}
+
+static inline void rx_add_defrag_cpu(long seq_key, uint64_t delta_ns)
+{
+    std::lock_guard<std::mutex> lock(g_rx_timing_mtx);
+    g_rx_timing[seq_key].defrag_cpu_ns += delta_ns;
+}
+
+static inline void rx_on_sample_complete(long seq_key, uint32_t frag_cnt)
+{
+    uint64_t wall_ns = 0;
+    uint64_t cpu_ns = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_rx_timing_mtx);
+        auto it = g_rx_timing.find(seq_key);
+        if (it != g_rx_timing.end())
+        {
+            if (it->second.first_seen)
+            {
+                wall_ns = now_ns() - it->second.first_frag_wall_ns;
+            }
+            cpu_ns = it->second.defrag_cpu_ns;
+            g_rx_timing.erase(it);
+        }
+    }
+
+    std::printf("RX_SEQ_SUMMARY,%ld,%u,%llu,%llu\n",
+            seq_key,
+            frag_cnt,
+            (unsigned long long)wall_ns,
+            (unsigned long long)cpu_ns);
+}
+
+
 using namespace eprosima::fastrtps::rtps;
 
 static void send_datasharing_ack(
@@ -692,6 +759,10 @@ bool StatefulReader::processDataFragMsg(
     // TODO: see if we need manage framework fragmented DATA message
     if (acceptMsgFrom(incomingChange->writerGUID, &pWP) && pWP)
     {
+
+        // ★ 첫 fragment 도착 wall time 기록 (sequence별 1회)
+        rx_on_frag_msg_in(incomingChange->sequenceNumber.to64long());
+
         // Always assert liveliness on scope exit
         auto assert_liveliness_lambda = [&lock, this, incomingChange](void*)
                 {
@@ -753,9 +824,14 @@ bool StatefulReader::processDataFragMsg(
                 {
                     work_change->instanceHandle = change_to_add->instanceHandle;
                 }
-
+                // ★ defragment CPU 시간 누적
+                uint64_t t1 = now_ns();
+                
                 work_change->add_fragments(change_to_add->serializedPayload, fragmentStartingNum,
                         fragmentsInSubmessage);
+
+                uint64_t t2 = now_ns();
+                rx_add_defrag_cpu(work_change->sequenceNumber.to64long(), t2 - t1);
             }
 
             // If this is the first time we have received fragments for this change, add it to history
@@ -774,7 +850,11 @@ bool StatefulReader::processDataFragMsg(
             // If change has been fully reassembled, mark as received and add notify user
             if (work_change != nullptr && work_change->is_fully_assembled())
             {
-                fastdds::dds::SampleRejectedStatusKind rejection_reason;
+
+                rx_on_sample_complete(work_change->sequenceNumber.to64long(),
+                          work_change->getFragmentCount());
+                
+                          fastdds::dds::SampleRejectedStatusKind rejection_reason;
                 if (mp_history->completed_change(work_change, changes_up_to, rejection_reason))
                 {
                     pWP->received_change_set(work_change->sequenceNumber);

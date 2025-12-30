@@ -53,6 +53,33 @@
 
 #include "../flowcontrol/FlowController.hpp"
 
+#include <time.h>
+#include <stdint.h>
+#include <cstdio>
+
+static inline uint64_t now_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// SequenceNumber_t 대신, 이미 to64long() 된 key만 받도록 변경
+static inline void log_tx_seq_summary(
+        long seq_key,
+        uint32_t frag_cnt,
+        uint64_t sample_wall_ns,
+        uint64_t frag_cpu_ns)
+{
+    std::printf("TX_SEQ_SUMMARY,%ld,%u,%llu,%llu\n",
+            seq_key,
+            frag_cnt,
+            (unsigned long long)sample_wall_ns,
+            (unsigned long long)frag_cpu_ns);
+}
+
+
+
 namespace eprosima {
 namespace fastrtps {
 namespace rtps {
@@ -690,6 +717,12 @@ DeliveryRetCode StatefulWriter::deliver_sample_to_network(
     FragmentNumber_t min_unsent_fragment = 0;
     bool need_reactivate_periodic_heartbeat = false;
 
+    
+    // ★ 여기 두 줄 추가 (이게 진짜 시작 시각/누적값)
+    uint64_t tx_sample_start_ns = now_ns();
+    uint64_t tx_frag_cpu_ns = 0;
+
+
     while (DeliveryRetCode::DELIVERED == ret_code &&
             min_unsent_fragment != n_fragments + 1)
     {
@@ -789,8 +822,15 @@ DeliveryRetCode StatefulWriter::deliver_sample_to_network(
                         {
                             if (min_unsent_fragment != n_fragments + 1)
                             {
-                                if (group.add_data_frag(*change, min_unsent_fragment, inline_qos))
+                                // ★ fragment 처리 CPU 시간 측정 시작
+                                uint64_t t1 = now_ns();
+                                bool ok = group.add_data_frag(*change, min_unsent_fragment, inline_qos);
+                                uint64_t t2 = now_ns();
+                                // ★ fragment 처리 CPU 시간 누적
+                                if (ok)
                                 {
+                                    tx_frag_cpu_ns += (t2 - t1);
+
                                     for (auto remote_reader = first_relevant_reader;
                                             remote_reader != matched_remote_readers_.end();
                                             ++remote_reader)
@@ -974,6 +1014,12 @@ DeliveryRetCode StatefulWriter::deliver_sample_to_network(
     {
         periodic_hb_event_->restart_timer(max_blocking_time);
     }
+
+    // ★ TX: 전체 sequence 처리 종료 시각 & 요약 로그
+    uint64_t tx_sample_end_ns = now_ns();
+    uint64_t tx_sample_wall_ns = tx_sample_end_ns - tx_sample_start_ns;
+    log_tx_seq_summary(change->sequenceNumber.to64long(), n_fragments, tx_sample_wall_ns, tx_frag_cpu_ns);
+
 
     return ret_code;
 }
